@@ -40,8 +40,6 @@ from pathlib import Path
 
 import numpy as np
 import pyrosetta
-from pyrosetta.rosetta.core.select.residue_selector import ResidueIndexSelector
-from pyrosetta.rosetta.core.select.residue_selector import get_residue_selector
 from pyrosetta.rosetta.core.pose import setPoseExtraScore
 
 from rosettalink.decorators import register_mover
@@ -57,7 +55,12 @@ from rosettalink.utils import run_and_log
 from rosettalink.utils import setup_tracer
 from rosettalink.utils import superimposed_rmsd
 from rosettalink.utils import work_dir
-import rosettalink.movers.BaseLinkMover as BaseLinkMover
+import rosettalink.movers.StructurePredictionMover as StructurePredictionMover
+
+# Confidence values a metric subtag can average: plddt one value per residue,
+# pae a residue by residue matrix.
+PER_RESIDUE_QUANTITIES = ("plddt", "pae")
+
 
 def _ca_coordinates(pose, resnums):
     """Alpha carbons of the residues given, as an array of rows."""
@@ -72,7 +75,7 @@ def _residue_map(mapping):
     return converted
 
 
-class ColabFold(BaseLinkMover.BaseLinkMover):
+class ColabFold(StructurePredictionMover.StructurePredictionMover):
     clones_ = list()
 
     def __init__(
@@ -91,7 +94,7 @@ class ColabFold(BaseLinkMover.BaseLinkMover):
         extra_args=None,
         work_dir=None,
     ):
-        BaseLinkMover.BaseLinkMover.__init__(self)
+        StructurePredictionMover.StructurePredictionMover.__init__(self)
         self.rmsd_metrics = []
         self.confidence_metrics = []
         # Populated by apply(): one pose per record beyond the first, exposed
@@ -472,7 +475,7 @@ class ColabFold(BaseLinkMover.BaseLinkMover):
                 prediction, input_pose, folded_resnums
             )
         for rmsd in self.rmsd_metrics:
-            measured = self._selected_positions(prediction, rmsd["calculation"])
+            measured = self.selected_positions(prediction, rmsd["calculation"])
             if not measured:
                 self.tracer_warning << (
                     f"Skipping RMSD {rmsd['name']}: calculation_selector picks no "
@@ -481,13 +484,13 @@ class ColabFold(BaseLinkMover.BaseLinkMover):
                 continue
 
             selectors = [
-                self._index_selector(measured),
-                self._index_selector([folded_resnums[position - 1] for position in measured]),
+                self.index_selector(measured),
+                self.index_selector([folded_resnums[position - 1] for position in measured]),
             ]
 
             superimpose = None
             if rmsd["alignment"] is not None:
-                aligned = self._selected_positions(prediction, rmsd["alignment"])
+                aligned = self.selected_positions(prediction, rmsd["alignment"])
                 if not aligned:
                     self.tracer_warning << (
                         f"Skipping RMSD {rmsd['name']}: alignment_selector picks no "
@@ -495,8 +498,8 @@ class ColabFold(BaseLinkMover.BaseLinkMover):
                     ) and self.tracer_warning.flush()
                     continue
                 superimpose = (
-                    self._index_selector(aligned),
-                    self._index_selector([folded_resnums[position - 1] for position in aligned]),
+                    self.index_selector(aligned),
+                    self.index_selector([folded_resnums[position - 1] for position in aligned]),
                 )
 
             rmsd_metric = pyrosetta.rosetta.core.simple_metrics.metrics.RMSDMetric()
@@ -592,19 +595,6 @@ class ColabFold(BaseLinkMover.BaseLinkMover):
         ) and self.tracer_info.flush()
         return mapping
 
-    @staticmethod
-    def _selected_positions(pose, selector):
-        """Residues a selector picks, in pose numbering. A selector of None is
-        every residue."""
-        if selector is None:
-            return list(range(1, pose.total_residue() + 1))
-        picked = selector.apply(pose)
-        return [resnum for resnum in range(1, pose.total_residue() + 1) if picked[resnum]]
-
-    @staticmethod
-    def _index_selector(resnums):
-        return ResidueIndexSelector(",".join(str(resnum) for resnum in resnums))
-
     def get_additional_output(self):
         # Pull-one-at-a-time: pops and returns one additional pose per call,
         # None once exhausted.
@@ -625,8 +615,8 @@ class ColabFold(BaseLinkMover.BaseLinkMover):
         self.models_ = tag.get_option_string("models") if tag.hasOption("models") else "1,2,3,4,5"
         self.msa_mode_ = tag.get_option_string("msa_mode") if tag.hasOption("msa_mode") else "single_sequence"
         self.existing_msa_file_ = tag.get_option_string("existing_msa_file") if tag.hasOption("existing_msa_file") else ""
-        self.existing_msa_selector_ = self._selector_option(tag, "existing_msa_selector", data)
-        self.subset_selector_ = self._selector_option(tag, "subset_selector", data)
+        self.existing_msa_selector_ = self.selector_option(tag, "existing_msa_selector", data)
+        self.subset_selector_ = self.selector_option(tag, "subset_selector", data)
         if self.msa_mode_ == "partial" and not self.existing_msa_file_:
             raise RuntimeError(
                 "msa_mode=partial needs existing_msa_file, one entry per chain in chain order"
@@ -657,9 +647,10 @@ class ColabFold(BaseLinkMover.BaseLinkMover):
         # RMSD and confidence metrics
         for child in tag.getTags():
             if child.getName() == "RMSD":
-                self.rmsd_metrics.append(self._parse_rmsd_tag(child, data))
+                self.rmsd_metrics.append(self.parse_rmsd_tag(child, data))
             elif child.getName() == "metric":
-                self.confidence_metrics.append(self._parse_metric_tag(child, data))
+                self.confidence_metrics.append(
+                    self.parse_metric_tag(child, data, PER_RESIDUE_QUANTITIES))
         # Reject an unknown atoms= value here rather than after the
         # prediction has already run.
         for rmsd in self.rmsd_metrics:
@@ -671,44 +662,6 @@ class ColabFold(BaseLinkMover.BaseLinkMover):
             for metric in self.confidence_metrics
         ]
         self.tracer_info << f"Confidence metrics found: {metric_names}\n" and self.tracer_info.flush()
-
-    def _parse_rmsd_tag(self, child, data):
-        """One RMSD subtag.
-
-        calculation_selector names the residues the RMSD is measured over and
-        alignment_selector the residues the structures are superimposed on.
-        Both name a residue selector and both default to every residue, so an
-        RMSD subtag with neither measures the whole prediction."""
-        return {
-            "name": child.get_option_string("name"),
-            "calculation": self._selector_option(child, "calculation_selector", data),
-            "alignment": self._selector_option(child, "alignment_selector", data),
-            "atoms": child.get_option_string("atoms") if child.hasOption("atoms") else "ca",
-        }
-
-    @staticmethod
-    def _selector_option(tag, option, data):
-        """The residue selector an attribute names, or None when unset, which
-        every caller reads as every residue."""
-        if not tag.hasOption(option):
-            return None
-        return get_residue_selector(tag.get_option_string(option), data)
-
-    def _parse_metric_tag(self, child, data):
-        """One metric subtag: base_metric names the per residue confidence
-        value and selector the residues it is averaged over, defaulting to
-        every residue."""
-        base_metric = child.get_option_string("base_metric").lower()
-        if base_metric not in ("plddt", "pae"):
-            raise RuntimeError(
-                f"metric {child.get_option_string('name')} has base_metric="
-                f"{child.get_option_string('base_metric')}, which is neither pLDDT nor pAE"
-            )
-        return {
-            "name": child.get_option_string("name"),
-            "quantity": base_metric,
-            "selector": self._selector_option(child, "selector", data),
-        }
 
     @staticmethod
     def mover_name():

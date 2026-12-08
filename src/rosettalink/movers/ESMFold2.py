@@ -48,7 +48,7 @@ import pyrosetta
 from pyrosetta.rosetta.core.pose import setPoseExtraScore
 
 from rosettalink.decorators import register_mover
-from rosettalink.movers import BaseLinkMover
+from rosettalink.movers import StructurePredictionMover
 from rosettalink.utils import carry_over
 from rosettalink.utils import parse_fasta_records
 from rosettalink.utils import resolve_rmsd_atoms
@@ -251,7 +251,7 @@ def parse_fold_kwargs(text):
     return kwargs
 
 
-class ESMFold2(BaseLinkMover.BaseLinkMover):
+class ESMFold2(StructurePredictionMover.StructurePredictionMover):
     clones_ = list()
 
     def __init__(
@@ -268,7 +268,7 @@ class ESMFold2(BaseLinkMover.BaseLinkMover):
         replace_pose="1",
         work_dir=None,
     ):
-        BaseLinkMover.BaseLinkMover.__init__(self)
+        StructurePredictionMover.StructurePredictionMover.__init__(self)
         self.rmsd_metrics = []
         self.confidence_metrics = []
 

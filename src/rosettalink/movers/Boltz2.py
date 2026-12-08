@@ -53,7 +53,7 @@ import pyrosetta
 from pyrosetta.rosetta.core.pose import setPoseExtraScore
 
 from rosettalink.decorators import register_mover
-from rosettalink.movers import BaseLinkMover
+from rosettalink.movers import StructurePredictionMover
 from rosettalink.utils import carry_over
 from rosettalink.utils import parse_fasta_records
 from rosettalink.utils import resolve_rmsd_atoms
@@ -66,7 +66,7 @@ from rosettalink.utils import work_dir
 PER_RESIDUE_QUANTITIES = ("plddt", "pae", "pde")
 
 
-class Boltz2(BaseLinkMover.BaseLinkMover):
+class Boltz2(StructurePredictionMover.StructurePredictionMover):
     clones_ = list()
 
     def __init__(
@@ -83,7 +83,7 @@ class Boltz2(BaseLinkMover.BaseLinkMover):
         extra_args=None,
         work_dir=None,
     ):
-        BaseLinkMover.BaseLinkMover.__init__(self)
+        StructurePredictionMover.StructurePredictionMover.__init__(self)
         self.rmsd_metrics = []
         self.confidence_metrics = []
 
