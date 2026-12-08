@@ -423,39 +423,18 @@ class ColabFold(StructurePredictionMover.StructurePredictionMover):
                 ) and self.tracer_warning.flush()
                 continue
 
-            resnums = self._selected_resnums(prediction, metric["selector"], len(scores[quantity]))
-            if not resnums:
+            value = self.averaged_over_selection(
+                prediction, metric["selector"], scores[quantity])
+            if value is None:
                 self.tracer_warning << (
                     f"Skipping metric {metric['name']}: its selector picks no residue "
                     f"of {record_id}\n"
                 ) and self.tracer_warning.flush()
                 continue
 
-            if quantity == "pae":
-                # pae is a residue by residue matrix, so restricting it to a
-                # selection means the block where both residues are selected.
-                values = [scores["pae"][i - 1][j - 1] for i in resnums for j in resnums]
-            else:
-                values = [scores[quantity][resnum - 1] for resnum in resnums]
-
-            value = float(np.mean(values))
             score_name = f"{self.prefix_name_}{metric['name']}"
             setPoseExtraScore(emitted, score_name, value)
             self.tracer_info << f"\t{record_id} {score_name}: {value}\n" and self.tracer_info.flush()
-
-    @staticmethod
-    def _selected_resnums(pose, selector, limit):
-        """Residues a selector picks, in pose numbering, up to the number of
-        residues the confidence values cover. A selector of None is every
-        residue."""
-        if selector is None:
-            return list(range(1, min(pose.total_residue(), limit) + 1))
-        picked = selector.apply(pose)
-        return [
-            resnum
-            for resnum in range(1, min(pose.total_residue(), limit) + 1)
-            if picked[resnum]
-        ]
 
     def _attach_rmsd_metrics(self, emitted, prediction, input_pose, folded_resnums):
         """Computes every configured <RMSD> between the prediction and the

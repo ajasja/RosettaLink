@@ -1,6 +1,8 @@
 # @file movers/StructurePredictionMover.py
 # @brief Base class of the movers that fold a pose and score the prediction.
 
+import numpy as np
+
 from rosettalink.movers import BaseLinkMover
 
 
@@ -56,4 +58,4 @@ class StructurePredictionMover(BaseLinkMover.BaseLinkMover):
             picked = [values[i - 1][j - 1] for i in resnums for j in resnums]
         else:
             picked = [values[resnum - 1] for resnum in resnums]
-        return float(sum(float(value) for value in picked) / len(picked))
+        return float(np.mean(picked))
