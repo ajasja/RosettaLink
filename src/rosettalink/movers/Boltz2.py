@@ -86,6 +86,7 @@ class Boltz2(StructurePredictionMover.StructurePredictionMover):
         StructurePredictionMover.StructurePredictionMover.__init__(self)
         self.rmsd_metrics = []
         self.confidence_metrics = []
+        self.ipsae_metrics = []
 
         self.cmd_header_ = cmd_header
         self.cache_ = cache
@@ -135,6 +136,7 @@ class Boltz2(StructurePredictionMover.StructurePredictionMover):
         copy.work_dir_ = self.work_dir_
         copy.rmsd_metrics = self.rmsd_metrics.copy()
         copy.confidence_metrics = self.confidence_metrics.copy()
+        copy.ipsae_metrics = self.ipsae_metrics.copy()
         Boltz2.clones_.append(copy)
         return copy
 
@@ -379,6 +381,9 @@ class Boltz2(StructurePredictionMover.StructurePredictionMover):
             setPoseExtraScore(prediction, score_name, value)
             self.tracer_info << f"\t{label}{score_name}: {value}\n" and self.tracer_info.flush()
 
+        self.attach_ipsae_metrics(
+            prediction, prediction, self._per_residue_values(pdb_file, "pae"), label)
+
     @staticmethod
     def _per_residue_values(pdb_file, quantity):
         """The array boltz writes beside a prediction for one quantity: plddt
@@ -436,6 +441,8 @@ class Boltz2(StructurePredictionMover.StructurePredictionMover):
         for child in tag.getTags():
             if child.getName() == "RMSD":
                 self.rmsd_metrics.append(self.parse_rmsd_tag(child, data))
+            elif child.getName() == "ipSAE":
+                self.ipsae_metrics.append(self.parse_ipsae_tag(child, data))
             elif child.getName() == "metric":
                 self.confidence_metrics.append(
                     self.parse_metric_tag(child, data, PER_RESIDUE_QUANTITIES)
@@ -581,6 +588,7 @@ class Boltz2(StructurePredictionMover.StructurePredictionMover):
         subelements = pyrosetta.rosetta.utility.tag.XMLSchemaSimpleSubelementList()
         subelements.add_simple_subelement("RMSD", rmsd_attrlist, "Self consistency RMSD between the prediction and the pose it was folded from")
         subelements.add_simple_subelement("metric", metric_attrlist, "Confidence value averaged over the residues a selector picks")
+        subelements.add_simple_subelement("ipSAE", cls.ipsae_attributes(), "ipSAE between two residue selections, computed from the predicted aligned error")
         pyrosetta.rosetta.protocols.moves.xsd_type_definition_w_attributes_and_repeatable_subelements(
             xsd, cls.mover_name(), description, attrlist, subelements)
 

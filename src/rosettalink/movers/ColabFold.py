@@ -97,9 +97,9 @@ class ColabFold(StructurePredictionMover.StructurePredictionMover):
         StructurePredictionMover.StructurePredictionMover.__init__(self)
         self.rmsd_metrics = []
         self.confidence_metrics = []
+        self.ipsae_metrics = []
         # Populated by apply(): one pose per record beyond the first, exposed
-        # through get_additional_output(). Unused while the results go
-        # the poses are served from the shared buffer instead.
+        # through get_additional_output().
         self.additional_poses_ = []
 
         self.replace_pose_ = replace_pose
@@ -148,6 +148,7 @@ class ColabFold(StructurePredictionMover.StructurePredictionMover):
         copy.work_dir_ = self.work_dir_
         copy.rmsd_metrics = self.rmsd_metrics.copy()
         copy.confidence_metrics = self.confidence_metrics.copy()
+        copy.ipsae_metrics = self.ipsae_metrics.copy()
         ColabFold.clones_.append(copy)
         return copy
 
@@ -436,6 +437,9 @@ class ColabFold(StructurePredictionMover.StructurePredictionMover):
             setPoseExtraScore(emitted, score_name, value)
             self.tracer_info << f"\t{record_id} {score_name}: {value}\n" and self.tracer_info.flush()
 
+        self.attach_ipsae_metrics(
+            emitted, prediction, scores.get("pae"), f"{record_id} ")
+
     def _attach_rmsd_metrics(self, emitted, prediction, input_pose, folded_resnums):
         """Computes every configured <RMSD> between the prediction and the
         residues of the pose it was folded from, and reports it on the pose
@@ -630,6 +634,8 @@ class ColabFold(StructurePredictionMover.StructurePredictionMover):
             elif child.getName() == "metric":
                 self.confidence_metrics.append(
                     self.parse_metric_tag(child, data, PER_RESIDUE_QUANTITIES))
+            elif child.getName() == "ipSAE":
+                self.ipsae_metrics.append(self.parse_ipsae_tag(child, data))
         # Reject an unknown atoms= value here rather than after the
         # prediction has already run.
         for rmsd in self.rmsd_metrics:
@@ -785,6 +791,7 @@ class ColabFold(StructurePredictionMover.StructurePredictionMover):
         subelements = pyrosetta.rosetta.utility.tag.XMLSchemaSimpleSubelementList()
         subelements.add_simple_subelement("RMSD", rmsd_attrlist, "Self consistency RMSD between the prediction and the pose it was folded from")
         subelements.add_simple_subelement("metric", metric_attrlist, "Confidence value averaged over the residues a selector picks")
+        subelements.add_simple_subelement("ipSAE", cls.ipsae_attributes(), "ipSAE between two residue selections, computed from the predicted aligned error")
         pyrosetta.rosetta.protocols.moves.xsd_type_definition_w_attributes_and_repeatable_subelements(
             xsd, cls.mover_name(), description, attrlist, subelements)
 

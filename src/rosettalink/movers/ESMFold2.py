@@ -2,9 +2,17 @@
 # @brief Rosetta mover to run ESMFold2 (structure prediction), as an
 #        alternative to the ColabFold and Boltz2 movers.
 #
-# Imports esm in process, so esm 3.4.0 or newer (python 3.12 or newer) must
-# be installed alongside PyRosetta. Weights are loaded once per process,
-# keyed by model and device, and reused by every apply() call.
+# run_command is the whole command prefix that reaches the worker script
+# esmfold2_worker.py, so esm need not be installed alongside PyRosetta:
+#
+#   run_command="/path/to/esm-env/bin/python"
+#   run_command="conda run -n esm python"
+#   run_command="singularity run --nv /path/to/esm.sif python"
+#
+# Set on the tag or in the ESMFold2 section of rosettalink.config.yaml. With
+# neither, esm is imported in process instead, which needs esm 3.4.0 or newer
+# (python 3.12 or newer) alongside PyRosetta. In process, weights are loaded
+# once per process, keyed by model and device, and reused by every apply().
 #
 # model selects the weights: biohub/ESMFold2, biohub/ESMFold2-Fast (single
 # sequence, faster), or a local directory.
@@ -41,6 +49,7 @@
 # or "all" include sidechains. See resolve_rmsd_atoms in rosettalink.utils.
 
 import json
+import shlex
 import time
 from pathlib import Path
 
@@ -48,207 +57,25 @@ import pyrosetta
 from pyrosetta.rosetta.core.pose import setPoseExtraScore
 
 from rosettalink.decorators import register_mover
+from rosettalink.esmfold2_runtime import PER_RESIDUE_QUANTITIES
+from rosettalink.esmfold2_runtime import as_samples
+from rosettalink.esmfold2_runtime import confidence_scores
+from rosettalink.esmfold2_runtime import fold
+from rosettalink.esmfold2_runtime import load_model
+from rosettalink.esmfold2_runtime import parse_fold_kwargs
+from rosettalink.esmfold2_runtime import per_residue_values
+from rosettalink.esmfold2_runtime import write_samples
 from rosettalink.movers import StructurePredictionMover
 from rosettalink.utils import carry_over
+from rosettalink.utils import mover_configuration
 from rosettalink.utils import parse_fasta_records
 from rosettalink.utils import resolve_rmsd_atoms
+from rosettalink.utils import run_and_log
 from rosettalink.utils import setup_tracer
 from rosettalink.utils import work_dir
 
-# Spelling of the model class has varied between esm releases.
-MODEL_CLASS_NAMES = ("EsmFold2Model", "ESMFold2Model")
-
-# Confidence metrics read off a result, in the order they are reported.
-# Values are recorded exactly as the model produces them: the ESMFold2 model
-# card documents pLDDT on 0-100 while its own examples print values on 0-1,
-# so nothing here is rescaled to match AF2 or Boltz.
-CONFIDENCE_KEYS = ("plddt", "ptm", "iptm", "pae", "pde")
-
-# Per residue confidence values a metric subtag averages over a selection:
-# plddt one value per residue, pae and pde a residue by residue matrix.
-PER_RESIDUE_QUANTITIES = ("plddt", "pae", "pde")
-
-# Loaded models, keyed by (model, device). Module level rather than per
-# instance because RosettaScripts clones movers - a MultiplePoseMover hands
-# each pose its own clone, and per-instance state would reload the weights
-# for every design.
-_MODEL_CACHE = {}
-
-
-def load_model(model_id, device, tracer_info):
-    """Returns the ESMFold2 model for model_id on device, loading it on first
-    use and reusing it afterwards. model_id is a huggingface repo id or a
-    local directory."""
-    cache_key = (model_id, device)
-    if cache_key in _MODEL_CACHE:
-        tracer_info << f"Reusing model already loaded for {cache_key}\n" and tracer_info.flush()
-        return _MODEL_CACHE[cache_key]
-
-    # Imported here, not at module scope, so this mover still registers in an
-    # environment without esm (it then fails on use, with this message).
-    try:
-        import esm.models.esmfold2 as esmfold2_module
-    except ImportError as error:
-        raise RuntimeError(
-            f"Could not import esm.models.esmfold2: {error}\n"
-            f"ESMFold2 needs esm 3.4.0 or newer, which requires python 3.12 or newer, "
-            f"installed in the same environment as PyRosetta. An older esm (3.2.x and "
-            f"earlier) imports fine but has no esmfold2 module."
-        )
-
-    model_class = None
-    for class_name in MODEL_CLASS_NAMES:
-        model_class = getattr(esmfold2_module, class_name, None)
-        if model_class is not None:
-            break
-    if model_class is None:
-        raise RuntimeError(
-            f"None of {MODEL_CLASS_NAMES} found in esm.models.esmfold2. "
-            f"Available: {sorted(name for name in dir(esmfold2_module) if 'old2' in name)}"
-        )
-
-    tracer_info << f"Loading {model_id} onto {device} (first use)\n" and tracer_info.flush()
-    started = time.perf_counter()
-    try:
-        model = model_class.from_pretrained(model_id, device=device).eval()
-    except TypeError:
-        # Releases that take the device separately rather than at load time.
-        model = model_class.from_pretrained(model_id).to(device).eval()
-    tracer_info << (
-        f"Loaded {model_id} in {time.perf_counter() - started:.1f}s\n"
-    ) and tracer_info.flush()
-
-    _MODEL_CACHE[cache_key] = model
-    return model
-
-
-def fold(model, chains, options):
-    """Folds every chain as one complex and returns the raw esm result. One
-    protein entry per chain keeps the residue numbering of the prediction
-    aligned with the pose the mover was handed."""
-    from esm.models.esmfold2 import (
-        ESMFold2InputBuilder,
-        ProteinInput,
-        StructurePredictionInput,
-    )
-
-    prediction_input = StructurePredictionInput(
-        sequences=[
-            ProteinInput(id=chain["id"], sequence=chain["sequence"])
-            for chain in chains
-        ]
-    )
-    return ESMFold2InputBuilder().fold(model, prediction_input, **options)
-
-
-def as_samples(result):
-    """Normalises the fold() return value into one entry per diffusion
-    sample. A single result becomes a one-item list."""
-    if isinstance(result, (list, tuple)):
-        return list(result)
-    for attribute in ("samples", "results", "predictions"):
-        candidate = getattr(result, attribute, None)
-        if isinstance(candidate, (list, tuple)):
-            return list(candidate)
-    return [result]
-
-
-def structure_text(model, sample):
-    """Serialises one sample. Returns (text, suffix), preferring pdb over
-    mmcif; Rosetta reads either."""
-    attempted = []
-
-    for method_name, suffix in (("result_to_pdb", ".pdb"), ("result_to_cif", ".cif")):
-        method = getattr(model, method_name, None)
-        if method is None:
-            continue
-        attempted.append(f"model.{method_name}()")
-        text = method(sample)
-        if isinstance(text, str):
-            return text, suffix
-
-    complex_object = getattr(sample, "complex", None)
-    if complex_object is not None:
-        for method_name, suffix in (("to_pdb", ".pdb"), ("to_mmcif", ".cif")):
-            method = getattr(complex_object, method_name, None)
-            if method is None:
-                continue
-            attempted.append(f"result.complex.{method_name}()")
-            text = method()
-            if isinstance(text, str):
-                return text, suffix
-
-    for attribute, suffix in (("pdb", ".pdb"), ("mmcif", ".cif"), ("cif", ".cif")):
-        text = getattr(sample, attribute, None)
-        if text is None:
-            continue
-        attempted.append(f"result.{attribute}")
-        if isinstance(text, str):
-            return text, suffix
-
-    raise RuntimeError(
-        f"Could not serialise the ESMFold2 result to pdb or mmcif. Tried: "
-        f"{attempted or 'nothing - the result exposes none of the known names'}. "
-        f"Result attributes: {sorted(name for name in dir(sample) if not name.startswith('_'))}"
-    )
-
-
-def to_scalar(value):
-    """Mean of a tensor or array, or the number itself. None if neither."""
-    mean = getattr(value, "mean", None)
-    if callable(mean):
-        value = mean()
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def per_residue_values(sample, quantity):
-    """The confidence array of one sample for one quantity, before it is
-    reduced to a scalar. None when the sample carries no such array."""
-    value = sample.get(quantity) if isinstance(sample, dict) else getattr(sample, quantity, None)
-    if value is None:
-        return None
-    tolist = getattr(value, "tolist", None)
-    if callable(tolist):
-        value = tolist()
-    if not isinstance(value, (list, tuple)):
-        return None
-    return value
-
-
-def confidence_scores(sample):
-    """Scalar confidence metrics of one sample, keyed as in CONFIDENCE_KEYS.
-    Per-residue arrays are reduced to their mean."""
-    scores = {}
-    for key in CONFIDENCE_KEYS:
-        value = sample.get(key) if isinstance(sample, dict) else getattr(sample, key, None)
-        if value is None:
-            continue
-        scalar = to_scalar(value)
-        if scalar is not None:
-            scores[key] = scalar
-    return scores
-
-
-def parse_fold_kwargs(text):
-    """Parses fold_kwargs="NAME=VALUE,NAME=VALUE" into a dict passed straight
-    to the esm fold() call. Values are read as json when they parse as json
-    (numbers, true/false, null) and as plain strings otherwise."""
-    kwargs = {}
-    for item in text.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        name, separator, value = item.partition("=")
-        if not separator:
-            raise RuntimeError(f"fold_kwargs expects NAME=VALUE, got: {item}")
-        try:
-            kwargs[name.strip()] = json.loads(value)
-        except json.JSONDecodeError:
-            kwargs[name.strip()] = value
-    return kwargs
+# Worker script, run by absolute path under the run_command interpreter.
+WORKER_SCRIPT = Path(__file__).resolve().parent.parent / "esmfold2_worker.py"
 
 
 class ESMFold2(StructurePredictionMover.StructurePredictionMover):
@@ -264,6 +91,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         num_diffusion_samples="1",
         seed=None,
         fold_kwargs=None,
+        run_command="",
         prefix_name="ESMFold2_",
         replace_pose="1",
         work_dir=None,
@@ -271,6 +99,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         StructurePredictionMover.StructurePredictionMover.__init__(self)
         self.rmsd_metrics = []
         self.confidence_metrics = []
+        self.ipsae_metrics = []
 
         self.model_ = model
         self.device_ = device
@@ -280,6 +109,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         self.num_diffusion_samples_ = num_diffusion_samples
         self.seed_ = seed
         self.fold_kwargs_ = fold_kwargs
+        self.run_command_ = run_command
         self.prefix_name_ = prefix_name
         self.replace_pose_ = replace_pose
         self.work_dir_ = work_dir
@@ -301,6 +131,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
             f"\tnum_diffusion_samples: {self.num_diffusion_samples_}\n"
             f"\tseed: {self.seed_}\n"
             f"\tfold_kwargs: {self.fold_kwargs_}\n"
+            f"\trun_command: {self.run_command_}\n"
             f"\tprefix_name: {self.prefix_name_}\n"
             f"\treplace_pose: {self.replace_pose_}\n"
             f"\twork_dir: {self.work_dir_}\n"
@@ -316,11 +147,13 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         copy.num_diffusion_samples_ = self.num_diffusion_samples_
         copy.seed_ = self.seed_
         copy.fold_kwargs_ = self.fold_kwargs_
+        copy.run_command_ = self.run_command_
         copy.prefix_name_ = self.prefix_name_
         copy.replace_pose_ = self.replace_pose_
         copy.work_dir_ = self.work_dir_
         copy.rmsd_metrics = self.rmsd_metrics.copy()
         copy.confidence_metrics = self.confidence_metrics.copy()
+        copy.ipsae_metrics = self.ipsae_metrics.copy()
         ESMFold2.clones_.append(copy)
         return copy
 
@@ -370,62 +203,42 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
             # without a change to this mover.
             options.update(parse_fold_kwargs(self.fold_kwargs_))
 
-        with work_dir(self.work_dir_, self.tracer_debug) as run_dir:
-            # We are already in run_dir at this point, so every prediction is
-            # written beside the one before it under a relative name.
+        with work_dir(self.work_dir_, self.tracer_debug):
+            # We are already in the work dir, so every prediction is written
+            # beside the one before it under a relative name.
+            #
+            # One stem per record, naming both its prediction files and the
+            # confidence file written beside each of them.
+            stems = [
+                record_id if record_id else str(index)
+                for index, (record_id, _) in enumerate(records)
+            ]
+
             # --- RUN ESMFOLD2 --- #
-            model = load_model(self.model_, self.device_, self.tracer_info)
+            command = self.resolve_run_command()
+            if command:
+                predictions = self._fold_in_subprocess(command, records, stems, options)
+            else:
+                predictions = self._fold_in_process(records, stems, options)
 
             # --- OUTPUT STRUCTURES --- #
-            # Written to disk before being read back, so the raw tool output
-            # of a run stays available for inspection.
+            # Read back from disk, where both folding paths leave them.
             designed_poses = []
-            for record_index, ((record_id, sequences), record_pose) in enumerate(
-                zip(records, record_poses)
-            ):
-                chains = [
-                    {"id": chr(ord("A") + chain_index), "sequence": sequence}
-                    for chain_index, sequence in enumerate(sequences)
-                ]
-                label = f"{record_id} " if record_id else ""
-
-                self.tracer_info << (
-                    f"Folding {label}({len(chains)} chain(s)) with {options}\n"
-                ) and self.tracer_info.flush()
-                started = time.perf_counter()
-                samples = as_samples(fold(model, chains, options))
-                self.tracer_info << (
-                    f"Folded {label}into {len(samples)} sample(s) "
-                    f"in {time.perf_counter() - started:.1f}s\n"
-                ) and self.tracer_info.flush()
-
-                for sample_index, sample in enumerate(samples):
-                    text, suffix = structure_text(model, sample)
-                    stem = (
-                        f"{record_id}_{sample_index}"
-                        if record_id
-                        else f"{record_index}_{sample_index}"
+            for record_index, structure_file in predictions:
+                sample = self._confidence_record(structure_file)
+                arrays = {
+                    quantity: per_residue_values(sample, quantity)
+                    for quantity in PER_RESIDUE_QUANTITIES
+                }
+                designed_poses.append(
+                    self._load_and_label_design(
+                        structure_file,
+                        confidence_scores(sample),
+                        record_poses[record_index],
+                        records[record_index][0],
+                        arrays,
                     )
-                    structure_file = Path(f"prediction_{stem}{suffix}")
-                    structure_file.write_text(text)
-
-                    scores = confidence_scores(sample)
-                    confidence_file = Path(f"confidence_{stem}.json")
-                    with open(confidence_file, "w") as f:
-                        json.dump(scores, f, indent=2)
-                    self.tracer_info << (
-                        f"Wrote {structure_file} and {confidence_file} in {run_dir}\n"
-                    ) and self.tracer_info.flush()
-
-                    arrays = {
-                        quantity: per_residue_values(sample, quantity)
-                        for quantity in PER_RESIDUE_QUANTITIES
-                    }
-                    designed_poses.append(
-                        self._load_and_label_design(
-                            structure_file, scores, record_pose, record_id, arrays
-                        )
-                    )
+                )
 
             # Primary output: same convention as the other movers - the pose
             # the caller already holds a reference to gets the first result.
@@ -436,6 +249,92 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
             # Mover::get_additional_output(), the standard Rosetta one-to-many
             # mechanism, instead of being silently discarded.
             self.additional_poses_ = list(designed_poses[1:])
+
+    def _log(self, message):
+        """Writes one message to the mover's info tracer."""
+        self.tracer_info << message and self.tracer_info.flush()
+
+    def resolve_run_command(self):
+        """The command prefix that reaches the worker script, from the tag or
+        from the ESMFold2 section of the configuration file. Empty when
+        neither sets one, which folds in process instead."""
+        if self.run_command_:
+            return self.run_command_
+        return mover_configuration("ESMFold2").get("run_command", "")
+
+    def _fold_in_process(self, records, stems, options):
+        """Folds every record against one model loaded in this process.
+        Returns (record index, structure file), in sample order."""
+        model = load_model(self.model_, self.device_, self._log)
+        predictions = []
+        for index, ((record_id, sequences), stem) in enumerate(zip(records, stems)):
+            chains = [
+                {"id": chr(ord("A") + chain_index), "sequence": sequence}
+                for chain_index, sequence in enumerate(sequences)
+            ]
+            self._log(f"Folding {stem} ({len(chains)} chain(s)) with {options}\n")
+            samples = as_samples(fold(model, chains, options))
+            for structure_file in write_samples(model, samples, stem, self._log):
+                predictions.append((index, structure_file))
+        return predictions
+
+    def _fold_in_subprocess(self, command, records, stems, options):
+        """Folds every record by running the worker script under command.
+        Returns (record index, structure file), in sample order."""
+        fasta_file = Path("input.fasta")
+        fasta_file.write_text("".join(
+            f">{stem}\n{':'.join(sequences)}\n"
+            for stem, (_, sequences) in zip(stems, records)
+        ))
+        self._log(f"Wrote {len(records)} record(s) to {fasta_file}\n")
+
+        arguments = [
+            f"--fasta_file {shlex.quote(str(fasta_file))}",
+            f"--model {shlex.quote(str(self.model_))}",
+            f"--device {shlex.quote(str(self.device_))}",
+            f"--num_loops {options['num_loops']}",
+            f"--num_sampling_steps {options['num_sampling_steps']}",
+            f"--num_diffusion_samples {options['num_diffusion_samples']}",
+        ]
+        if "seed" in options:
+            arguments.append(f"--seed {options['seed']}")
+        if self.fold_kwargs_:
+            arguments.append(f"--fold_kwargs {shlex.quote(str(self.fold_kwargs_))}")
+        run_and_log(
+            f"{command} {shlex.quote(str(WORKER_SCRIPT))} {' '.join(arguments)}",
+            self.tracer_info,
+            self.tracer_error,
+        )
+
+        predictions = []
+        for index, stem in enumerate(stems):
+            structure_files = self._prediction_files(stem)
+            if not structure_files:
+                raise RuntimeError(
+                    f"The ESMFold2 worker wrote no prediction for record {stem} in "
+                    f"{Path.cwd()}. Expected prediction_{stem}_<sample>.pdb or .cif"
+                )
+            predictions.extend((index, path) for path in structure_files)
+        return predictions
+
+    @staticmethod
+    def _prediction_files(stem):
+        """Prediction files one record produced, in sample order."""
+        prefix = f"prediction_{stem}_"
+        numbered = [
+            (int(path.stem[len(prefix):]), path)
+            for path in Path(".").glob(f"{prefix}*")
+            if path.stem[len(prefix):].isdigit()
+            and path.suffix.lower() in (".pdb", ".cif", ".mmcif")
+        ]
+        return [path for _, path in sorted(numbered)]
+
+    @staticmethod
+    def _confidence_record(structure_file):
+        """The confidence values written beside one prediction."""
+        stem = structure_file.name[len("prediction_"):].rsplit(".", 1)[0]
+        path = structure_file.parent / f"confidence_{stem}.json"
+        return json.loads(path.read_text())
 
     @staticmethod
     def _pose_from_structure_file(structure_file):
@@ -576,6 +475,9 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
             setPoseExtraScore(prediction, score_name, value)
             self.tracer_info << f"\t{label}{score_name}: {value}\n" and self.tracer_info.flush()
 
+        self.attach_ipsae_metrics(
+            prediction, prediction, (arrays or {}).get("pae"), label)
+
     def get_additional_output(self):
         # Pull-one-at-a-time: pops and returns one additional sample per
         # call, None once exhausted.
@@ -598,6 +500,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         self.num_diffusion_samples_ = tag.get_option_string("num_diffusion_samples") if tag.hasOption("num_diffusion_samples") else "1"
         self.seed_ = tag.get_option_string("seed") if tag.hasOption("seed") else ""
         self.fold_kwargs_ = tag.get_option_string("fold_kwargs") if tag.hasOption("fold_kwargs") else ""
+        self.run_command_ = tag.get_option_string("run_command") if tag.hasOption("run_command") else ""
         self.prefix_name_ = tag.get_option_string("prefix_name") if tag.hasOption("prefix_name") else "ESMFold2_"
         self.replace_pose_ = tag.get_option_bool("replace_pose") if tag.hasOption("replace_pose") else True
         self.work_dir_ = tag.get_option_string("work_dir") if tag.hasOption("work_dir") else ""
@@ -616,6 +519,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
             f"\tnum_diffusion_samples: {self.num_diffusion_samples_}\n"
             f"\tseed: {self.seed_}\n"
             f"\tfold_kwargs: {self.fold_kwargs_}\n"
+            f"\trun_command: {self.run_command_}\n"
             f"\tprefix_name: {self.prefix_name_}\n"
             f"\treplace_pose: {self.replace_pose_}\n"
             f"\twork_dir: {self.work_dir_}\n"
@@ -625,6 +529,8 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         for child in tag.getTags():
             if child.getName() == "RMSD":
                 self.rmsd_metrics.append(self.parse_rmsd_tag(child, data))
+            elif child.getName() == "ipSAE":
+                self.ipsae_metrics.append(self.parse_ipsae_tag(child, data))
             elif child.getName() == "metric":
                 self.confidence_metrics.append(
                     self.parse_metric_tag(child, data, PER_RESIDUE_QUANTITIES)
@@ -686,6 +592,11 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
             "seed",
             XMLSchemaType(xs_string),
             "Random seed for sampling. Left unset (the esm default applies) unless explicitly provided",
+            ""))
+        attrlist.append(XMLSchemaAttribute.attribute_w_default(
+            "run_command",
+            XMLSchemaType(xs_string),
+            "Command prefix that reaches the worker script, e.g. the python of an environment carrying esm. Left unset, the ESMFold2 section of the configuration file is used, and failing that esm is imported in process",
             ""))
         attrlist.append(XMLSchemaAttribute.attribute_w_default(
             "fold_kwargs",
@@ -770,6 +681,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         subelements = pyrosetta.rosetta.utility.tag.XMLSchemaSimpleSubelementList()
         subelements.add_simple_subelement("RMSD", rmsd_attrlist, "Self consistency RMSD between the prediction and the pose it was folded from")
         subelements.add_simple_subelement("metric", metric_attrlist, "Confidence value averaged over the residues a selector picks")
+        subelements.add_simple_subelement("ipSAE", cls.ipsae_attributes(), "ipSAE between two residue selections, computed from the predicted aligned error")
         pyrosetta.rosetta.protocols.moves.xsd_type_definition_w_attributes_and_repeatable_subelements(
             xsd, cls.mover_name(), description, attrlist, subelements)
 

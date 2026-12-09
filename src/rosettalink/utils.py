@@ -551,3 +551,69 @@ def build_partial_a3m(chain_sequences, chain_alignments, chain_covered):
 def chain_letter(index):
     letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     return letters[index % len(letters)]
+
+
+# ipSAE, the interface score of R. Dunbrack, biorxiv 2025.02.10.637595,
+# following the reference implementation at github.com/DunbrackLab/IPSAE,
+# which is under the MIT licence. These give its ipsae_d0res variant, the
+# one that paper reports as ipSAE.
+IPSAE_PAE_CUTOFF = 15.0
+
+
+def pae_matrix(pae):
+    """The predicted aligned error as a square residue by residue array of
+    floats, with any leading length one axis dropped. Raises when the input
+    is not such a matrix, e.g. a per residue vector."""
+    import numpy as np
+
+    matrix = np.squeeze(np.asarray(pae, dtype=float))
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError(
+            f"Predicted aligned error is not a square residue by residue "
+            f"matrix: shape {np.asarray(pae).shape}")
+    return matrix
+
+
+def _ipsae_d0(contacts):
+    """The d0 of Yang and Skolnick for a count of contacting residues,
+    floored at a count of 26 and at a value of 1.0."""
+    import numpy as np
+
+    count = np.maximum(26.0, np.asarray(contacts, dtype=float))
+    return np.maximum(1.0, 1.24 * (count - 15.0) ** (1.0 / 3.0) - 1.8)
+
+
+def ipsae_asym(pae, aligned, scored, pae_cutoff=IPSAE_PAE_CUTOFF):
+    """ipSAE of the residues in scored measured from the residues in
+    aligned, which differs from the same pair taken the other way round.
+
+    pae is the predicted aligned error matrix in Angstrom, pae[i][j] the
+    error at residue j when the structure is aligned on residue i. aligned
+    and scored hold 0 based indices into it. Each aligned residue scores the
+    residues of scored that are under pae_cutoff from it, normalised by how
+    many those are; the value is the best any one aligned residue reaches,
+    and 0.0 when no pair is under the cutoff."""
+    import numpy as np
+
+    matrix = pae_matrix(pae)
+    rows = np.asarray(list(aligned), dtype=int)
+    columns = np.asarray(list(scored), dtype=int)
+    if rows.size == 0 or columns.size == 0:
+        return 0.0
+
+    block = matrix[np.ix_(rows, columns)]
+    under_cutoff = block < pae_cutoff
+    contacts = under_cutoff.sum(axis=1)
+
+    scaled = 1.0 / (1.0 + (block / _ipsae_d0(contacts)[:, None]) ** 2.0)
+    totals = np.where(under_cutoff, scaled, 0.0).sum(axis=1)
+    per_residue = np.divide(totals, contacts,
+                            out=np.zeros_like(totals), where=contacts > 0)
+    return float(per_residue.max())
+
+
+def ipsae(pae, group_a, group_b, pae_cutoff=IPSAE_PAE_CUTOFF):
+    """The larger of the two directions of ipsae_asym, which is the value
+    the reference implementation reports for a pair of chains."""
+    return max(ipsae_asym(pae, group_a, group_b, pae_cutoff),
+               ipsae_asym(pae, group_b, group_a, pae_cutoff))
