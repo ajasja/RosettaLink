@@ -18,6 +18,10 @@
   conditioned_selector on the scoring stage names the chain that was held,
   which is what tells rfd4 which chain was designed.
 
+  The scoring stage emits the refold its metrics were measured on, carrying
+  the reslabels and scores of the design it was predicted from. Set
+  replace_pose="false" on it to emit the design instead.
+
   The last step of a PROTOCOLS list decides how many poses come out, so
   everything after the scoring stage sits inside FOR_EACH_POSE.
 -->
@@ -31,6 +35,10 @@
         <Chain name="binder" chains="A" />
         <Chain name="target" chains="B" />
     </RESIDUE_SELECTORS>
+
+    <TASKOPERATIONS>
+        <RestrictToRepacking name="repack_only" />
+    </TASKOPERATIONS>
 
     <FILTERS>
         <!-- ReadPoseExtraScoreFilter passes when the score is at or below
@@ -73,6 +81,21 @@
             prefix_name="of3_"
             work_dir="03_evaluate" />
 
+        <!-- Repacks the refold's sidechains for rosetta's energies. -->
+        <PackRotamersMover name="repack" scorefxn="sfxn"
+            task_operations="repack_only" />
+
+        <!-- Interface between the binder and the target, reported as score
+             keys prefixed if_, among them if_dG_separated, if_dSASA_int,
+             if_sc_value and if_packstat. -->
+        <InterfaceAnalyzerMover name="analyse_interface"
+            interface="A_B"
+            scorefxn="sfxn"
+            pack_separated="true"
+            packstat="true"
+            interface_sc="true"
+            scorefile_reporting_prefix="if" />
+
     </MOVERS>
 
     <PROTOCOLS>
@@ -82,6 +105,8 @@
 
         <FOR_EACH_POSE><PROTOCOLS>
             <Add filter="interface_resolved" />
+            <Add mover="repack" />
+            <Add mover="analyse_interface" />
             <Add filter="apolar_segment" />
             <Add filter="netcharge" />
         </PROTOCOLS></FOR_EACH_POSE>

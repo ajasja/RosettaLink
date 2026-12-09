@@ -36,6 +36,10 @@ designs:
 CONTIG = "B1-150, /0, 90-120"
 NUM_REPLICATES = 2
 
+# How far stubs/rfd4.py moves a refold from the structure it was predicted
+# from.
+REFOLD_SHIFT = 100.0
+
 # A spec no combination of attributes would produce: its own design name, a
 # hotspot condition and a Hydra override.
 SPEC = """
@@ -156,6 +160,39 @@ def test_evaluate_scores_the_poses_it_is_given(evaluate_results):
 		assert "of3_refolded_backbone_rmsd.rmsd" in row
 	# A path column is not a score.
 	assert "of3_designed_structure_path" not in rows[0]
+
+
+def test_evaluate_emits_the_refold(evaluate_results):
+	"""replace_pose defaults to true, so the pose that comes out is the refold
+	the metrics were measured on. The stub moves every refolded x coordinate by
+	REFOLD_SHIFT, which is what separates it from the structure handed in."""
+	output_dir, _, work_dir = evaluate_results
+
+	refolds = sorted((work_dir / "02_evaluate").rglob("*_refolded.cif"))
+	assert len(refolds) == 2, refolds
+
+	handed_in = []
+	for path in sorted((work_dir / "02_evaluate").rglob("inputs/*.cif")):
+		lines = path.read_text().splitlines()
+		columns = [
+			line.split(".", 1)[1].strip()
+			for line in lines if line.startswith("_atom_site.")
+		]
+		index = columns.index("Cartn_x")
+		handed_in.append(float(next(
+			line.split()[index] for line in lines if line.startswith("ATOM"))))
+
+	emitted = []
+	for path in sorted(output_dir.glob("*.pdb")):
+		emitted.append(float(next(
+			line[30:38] for line in path.read_text().splitlines()
+			if line.startswith("ATOM"))))
+
+	assert len(emitted) == len(handed_in) == 2
+	for came_out, went_in in zip(sorted(emitted), sorted(handed_in)):
+		assert abs(came_out - went_in - REFOLD_SHIFT) < 0.1, (
+			f"emitted structures start at {sorted(emitted)}, the structures "
+			f"handed in at {sorted(handed_in)}")
 
 
 def test_evaluate_reads_the_structures_as_mmcif(evaluate_results):

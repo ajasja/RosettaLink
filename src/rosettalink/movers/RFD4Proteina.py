@@ -1,25 +1,19 @@
 # @file movers/RFD4Proteina.py
 # @brief Rosetta mover to run RFD4-Proteina
 #
-# run_command is the whole command prefix reaching the program, e.g.
-# "singularity run --nv /path/to/rfd4.sif rfd4-generate". Unset, it comes
-# from the RFD4Proteina section of rosettalink.config.yaml.
+# run_command is the command prefix reaching the program; unset it comes from
+# the RFD4Proteina section of rosettalink.config.yaml. mode picks the entry
+# point, generate or evaluate; evaluate takes evaluate_run_command, or
+# run_command with rfd4-generate replaced.
 #
-# mode picks the entry point: generate designs structures, evaluate scores
-# structures that already exist. Evaluating takes the configuration's
-# evaluate_run_command, or run_command with rfd4-generate replaced.
+# Paths are relative to utils.work_dir: inputs/, spec.yaml, output/. Both
+# entry points are given mmCIF.
 #
-# The mover runs inside utils.work_dir, so every path it passes is relative
-# to it: inputs/, spec.yaml, output/. Both entry points are given mmCIF.
+# Settings come from config_file, one yaml whose top-level keys become hydra
+# key=value arguments and whose designs key holds a condition spec, or from
+# spec_file. Precedence: config_file, the attributes set, extra_args.
 #
-# Settings reach the program as config_file, one yaml holding the whole run
-# whose top-level keys become hydra key=value arguments, or spec_file, a
-# condition spec on its own; config_file's reserved designs key holds a
-# condition spec too. Precedence is config_file, then the attributes that are
-# set, then extra_args. inputs and out_dir are the mover's own.
-#
-# prefix_name is put in front of every reslabel and score key it stamps.
-# Every pose of the step before is taken as an input structure.
+# prefix_name goes in front of every reslabel and score key.
 
 import csv
 import os
@@ -33,12 +27,14 @@ import pyrosetta
 from pyrosetta.rosetta.core.pose import setPoseExtraScore
 from pyrosetta.rosetta.core.select.residue_selector import get_residue_selector
 from rosettalink.decorators import register_mover
+from rosettalink.utils import carry_over
 from rosettalink.utils import get_run_command
 from rosettalink.utils import mover_configuration
 from rosettalink.utils import run_and_log
 from rosettalink.utils import setup_tracer
 from rosettalink.utils import work_dir
 import rosettalink.movers.BaseLinkMover as BaseLinkMover
+import rosettalink.rfd4_conditioning as rfd4_conditioning
 
 
 # Design name the mover gives a spec it writes itself. rfd4-generate uses it
@@ -48,15 +44,16 @@ EXAMPLE_ID = "design"
 # config_file key holding the condition spec rather than a hydra argument.
 DESIGNS_KEY = "designs"
 
-# atom_site columns rfd4 records its conditioning in, written in this order,
-# and the values they carry where nothing was held. Coordinates are held per
-# atom and only for the backbone; a sequence is held per residue.
+# atom_site columns the mover writes to record conditioning, in this order.
 CONDITION_SEQUENCE = "condition_sequence_1_residue"
 CONDITION_SOURCE = "annotation_src-coordinate-conditioned-region_1_atom"
 CONDITION_COORDINATES = "condition_CoordinateGroup_1_atom"
 MASKED = "<M>"
 UNSET = "."
 BACKBONE = ("N", "CA", "C", "O")
+
+# The refold a scored evaluate run writes, keyed on the dumped structure.
+REFOLD_PATTERN = "output/evaluation_samples/{stem}_*/*_refolded.cif"
 
 # A contig segment naming a chain, e.g. B1-150 or B60. The chain is the
 # leading letters.
@@ -75,11 +72,12 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
 
     def __init__(self, mode="generate", contig=None, num_replicates=None,
                  batch_size=None, hold_input=True, metrics_tags=None,
-                 conditioned_selector=None, spec_file=None,
+                 conditioned_selector=None, replace_pose=True, spec_file=None,
                  config_file=None, run_command="",
                  extra_args=None, work_dir=None, prefix_name=""):
         BaseLinkMover.BaseLinkMover.__init__(self)
         self.mode_ = mode
+        self.replace_pose_ = replace_pose
         self.contig_ = contig
         self.num_replicates_ = num_replicates
         self.batch_size_ = batch_size
@@ -101,6 +99,7 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
     def clone(self):
         copy = RFD4Proteina()
         copy.mode_ = self.mode_
+        copy.replace_pose_ = self.replace_pose_
         copy.contig_ = self.contig_
         copy.num_replicates_ = self.num_replicates_
         copy.batch_size_ = self.batch_size_
@@ -119,8 +118,7 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
     def apply(self, pose):
         run_command = self._run_command()
         input_poses = self.take_input_poses(pose)
-        # Read before work_dir() changes directory: a relative path on the tag
-        # names the run directory.
+        # Read before work_dir() changes directory.
         settings, designs = self._read_config_file()
         spec = self._read_spec_file(designs)
 
@@ -193,9 +191,8 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
         """Writes one pose as the mmCIF the program reads, without hydrogens.
 
         conditioned is a per residue vector of the residues whose sequence and
-        coordinates were held while the structure was designed. Given one,
-        three further atom_site columns record it the way rfd4 records it in
-        its own output."""
+        coordinates were held. Given one, three further atom_site columns
+        record it."""
         pyrosetta.rosetta.core.io.mmcif.dump_cif(pose, str(path))
 
         kept, columns, in_atom_site = [], [], False
@@ -212,8 +209,7 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
                 if fields[columns.index("type_symbol")] == "H":
                     continue
                 if conditioned is not None:
-                    # dump_cif writes atoms in pose order, so each new chain
-                    # and sequence number is the next residue.
+                    # Atoms come in pose order.
                     key = (fields[columns.index("label_asym_id")],
                            fields[columns.index("label_seq_id")])
                     if key != previous_key:
@@ -403,8 +399,8 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
     def _generated_files(self):
         """Every design the generate entry point wrote, sorted by name.
 
-        A scored run writes its refold into the same directory, so the search
-        keys off the _generated suffix."""
+        Globs *_generated.cif, which excludes the refold a scored run writes
+        into the same directory."""
         samples_dir = Path("output/inference_samples")
         cif_files = sorted(samples_dir.rglob("*_generated.cif"))
         if cif_files:
@@ -455,15 +451,48 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
 
         scored = []
         for index, input_pose in enumerate(input_poses):
-            emitted = input_pose.clone()
             row = scores.get(names[index])
             if row is None:
                 raise Exception(
                     f"RFD4Proteina mode=evaluate returned no metrics row for "
                     f"{names[index]}: scored {sorted(scores)}")
+            if self.replace_pose_:
+                emitted = self._load_refold(names[index], input_pose)
+            else:
+                emitted = input_pose.clone()
             self._apply_scores(emitted, row)
             scored.append(emitted)
         return scored
+
+    def _load_refold(self, name, input_pose):
+        """The refold of one scored structure, carrying the reslabels and
+        scores of the pose it was predicted from."""
+        stem = Path(name).stem
+        refolds = sorted(Path().glob(REFOLD_PATTERN.format(stem=stem)))
+        if not refolds:
+            raise Exception(
+                f"RFD4Proteina mode=evaluate found no refold for {name} and "
+                f"replace_pose is set. A refolding metrics_tag such as "
+                f"ppi_refolding writes one; set replace_pose=false to emit "
+                f"the structure handed in instead")
+
+        refold = refolds[0]
+        if len(refolds) > 1:
+            self.tracer_info << (
+                f"\t{len(refolds)} refolds for {name}, reading {refold} \n"
+            ) and self.tracer_info.flush()
+
+        pose = pyrosetta.pose_from_file(str(refold))
+        if pose.total_residue() != input_pose.total_residue():
+            raise Exception(
+                f"RFD4Proteina mode=evaluate read {refold} with "
+                f"{pose.total_residue()} residue(s) against "
+                f"{input_pose.total_residue()} handed in, so the reslabels "
+                f"cannot be carried over. Set replace_pose=false")
+
+        carry_over(pose, input_pose)
+        self.tracer_info << f"\tread refold {refold} \n" and self.tracer_info.flush()
+        return pose
 
     # ---------------------------------------------------------------- output
 
@@ -502,19 +531,39 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
             self.tracer_info << f"\t{applied} metric(s) scored \n" and self.tracer_info.flush()
 
     def _load_design(self, cif_file, scores, example_id):
-        """Loads one design, stamps the `all` reslabel and carries over any
-        metrics measured for it."""
+        """Loads one design, stamps the reslabels of its conditioning and
+        carries over any metrics measured for it."""
         pose = pyrosetta.pose_from_file(str(cif_file))
-
-        label = f"{self.prefix_name_}all"
-        for resnum in range(1, pose.total_residue() + 1):
-            pose.pdb_info().add_reslabel(resnum, label)
-        self.tracer_info << f"\t{label}: {pose.total_residue()} residue(s) \n" and self.tracer_info.flush()
+        self._stamp_labels(pose, cif_file)
 
         row = scores.get(example_id)
         if row is not None:
             self._apply_scores(pose, row)
         return pose
+
+    def _stamp_labels(self, pose, cif_file):
+        """Puts the reslabels of one structure's conditioning onto the pose.
+
+        A label matching no residue is left off. The structure is read in file
+        order, which is the order pose_from_file reads it in, so the residue
+        counts must agree before anything is stamped."""
+        found, warnings = rfd4_conditioning.labels(cif_file)
+        for warning in warnings:
+            self.tracer_warning << f"\t{warning} \n" and self.tracer_warning.flush()
+
+        residues = len(found.get("all", ()))
+        if residues != pose.total_residue():
+            self.tracer_warning << (
+                f"\t{cif_file} holds {residues} residue(s) against "
+                f"{pose.total_residue()} in the pose, so no reslabel is "
+                f"stamped \n") and self.tracer_warning.flush()
+            return
+
+        for label in sorted(found):
+            name = f"{self.prefix_name_}{label}"
+            for resnum in found[label]:
+                pose.pdb_info().add_reslabel(resnum, name)
+            self.tracer_info << f"\t{name}: {len(found[label])} residue(s) \n" and self.tracer_info.flush()
 
     def get_additional_output(self):
         if not self.additional_poses_:
@@ -538,6 +587,7 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
         self.conditioned_selector_ = (
             get_residue_selector(tag.get_option_string("conditioned_selector"), data)
             if tag.hasOption("conditioned_selector") else None)
+        self.replace_pose_ = tag.get_option_bool("replace_pose") if tag.hasOption("replace_pose") else True
         self.spec_file_ = tag.get_option_string("spec_file") if tag.hasOption("spec_file") else None
         self.config_file_ = tag.get_option_string("config_file") if tag.hasOption("config_file") else None
         self.run_command_ = tag.get_option_string("run_command") if tag.hasOption("run_command") else ""
@@ -567,10 +617,17 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
             "mode",
             XMLSchemaType(xs_string),
             "Entry point to run. generate designs structures from the poses it is given, "
-            "the default. evaluate scores them instead and emits them unchanged apart "
-            "from their score keys. contig, num_replicates, batch_size and hold_input "
-            "apply to generate; metrics_tags is required by evaluate",
+            "the default. evaluate scores them instead and emits the refold it measured "
+            "them against. contig, num_replicates, batch_size and hold_input apply to "
+            "generate; metrics_tags and replace_pose apply to evaluate",
             "generate"))
+        attrlist.append(XMLSchemaAttribute.attribute_w_default(
+            "replace_pose",
+            XMLSchemaType(xs_boolean),
+            "With mode=evaluate, emit the refold the metrics were measured on, carrying "
+            "the reslabels and scores of the structure handed in. Set false to emit that "
+            "structure instead, with the metrics on it. Unused by mode=generate",
+            "true"))
         attrlist.append(XMLSchemaAttribute.attribute_w_default(
             "contig",
             XMLSchemaType(xs_string),

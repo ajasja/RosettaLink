@@ -8,6 +8,10 @@ recorded fixture into the layout the mover reads back:
 
 A scored run writes {example_id}_{n}_of3_ppi_refolded.cif into that same
 directory, which this writes too.
+
+Evaluating writes one refold per input structure instead, under
+
+    {out_dir}/evaluation_samples/{stem}_{id}/{stem}_{id}_af3_ppi_refolded.cif
 """
 
 import csv
@@ -59,6 +63,31 @@ def recorded_designs(fixture):
 	return structures
 
 
+REFOLD_SHIFT = 100.0
+
+
+def write_refold(structure, path):
+	"""One structure with every x coordinate moved by REFOLD_SHIFT, so a
+	refold is told apart from what it was predicted from."""
+	lines = structure.read_text().splitlines()
+	columns = [
+		line.split(".", 1)[1].strip()
+		for line in lines if line.startswith("_atom_site.")
+	]
+	if "Cartn_x" not in columns:
+		raise StubError(f"No Cartn_x column in {structure}")
+	index = columns.index("Cartn_x")
+
+	moved = []
+	for line in lines:
+		if line.startswith(("ATOM", "HETATM")):
+			fields = line.split()
+			fields[index] = f"{float(fields[index]) + REFOLD_SHIFT:.3f}"
+			line = " ".join(fields)
+		moved.append(line)
+	path.write_text("\n".join(moved) + "\n")
+
+
 def evaluate(argv, inputs_dir):
 	"""One metrics row per input structure, keyed by the path it was read
 	from, which is how the mover maps a row back onto its pose."""
@@ -69,8 +98,17 @@ def evaluate(argv, inputs_dir):
 	if not setting(argv, "metrics_tags"):
 		raise StubError("rfd4-evaluate requires metrics_tags")
 
-	metrics_dir = Path(setting(argv, "out_dir", "output")) / "evaluation_metrics"
+	out_dir = Path(setting(argv, "out_dir", "output"))
+	metrics_dir = out_dir / "evaluation_metrics"
 	metrics_dir.mkdir(parents=True, exist_ok=True)
+
+	# The refold scored for each structure, which the mover emits in place of
+	# the structure handed to it.
+	for structure in structures:
+		refold_dir = out_dir / "evaluation_samples" / f"{structure.stem}_stub"
+		refold_dir.mkdir(parents=True, exist_ok=True)
+		write_refold(
+			structure, refold_dir / f"{structure.stem}_stub_af3_ppi_refolded.cif")
 
 	with open(metrics_dir / "per_example_metrics.csv", "w", newline="") as handle:
 		writer = csv.writer(handle)
