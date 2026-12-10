@@ -64,14 +64,40 @@ def declared_attributes(tree):
 	return names
 
 
+def base_modules(tree):
+	"""Module names the module imports from the movers package, i.e. the base
+	classes whose declarations it inherits."""
+	names = set()
+	for node in ast.walk(tree):
+		if isinstance(node, ast.ImportFrom) and node.module == "rosettalink.movers":
+			names.update(alias.name for alias in node.names)
+		elif isinstance(node, ast.Import):
+			names.update(
+				alias.name.rsplit(".", 1)[1]
+				for alias in node.names
+				if alias.name.startswith("rosettalink.movers.")
+			)
+	return names
+
+
 def mover_schemas():
-	"""{tag name: set of attributes} for every mover in the package."""
+	"""{tag name: set of attributes} for every mover in the package, including
+	the attributes its base modules declare."""
+	trees = {path.stem: parsed(path) for path in MOVER_FILES}
+	declared = {stem: declared_attributes(tree) for stem, tree in trees.items()}
+
+	def with_bases(stem, seen):
+		names = set(declared.get(stem, ()))
+		for base in base_modules(trees[stem]) if stem in trees else ():
+			if base not in seen:
+				names |= with_bases(base, seen | {stem})
+		return names
+
 	schemas = {}
-	for path in MOVER_FILES:
-		tree = parsed(path)
+	for stem, tree in trees.items():
 		name = mover_name(tree)
 		if name:
-			schemas[name] = declared_attributes(tree) | ALWAYS_ALLOWED
+			schemas[name] = with_bases(stem, set()) | ALWAYS_ALLOWED
 	return schemas
 
 
