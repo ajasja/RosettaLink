@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=rosettalink
-#SBATCH --partition=gpu-a40,gpu-l40s
+#SBATCH --partition=gpu-l40s
 #SBATCH --gres=gpu:1
 #SBATCH --exclude=compute-6-4
 #SBATCH --cpus-per-task=2
