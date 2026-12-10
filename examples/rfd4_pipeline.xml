@@ -15,7 +15,7 @@
   contig segment keeps the chain letter it had in the input and a generated
   segment is given a new one, so the target stays B and the binder becomes A.
 
-  conditioned_selector on the scoring stage names the chain that was held,
+  fixed_residues_selector on the scoring stage names the chain that was held,
   which is what tells rfd4 which chain was designed.
 
   The scoring stage emits the refold its metrics were measured on, carrying
@@ -76,7 +76,7 @@
         <RFD4Proteina name="refold_and_score"
             mode="evaluate"
             metrics_tags="ppi_refolding"
-            conditioned_selector="target"
+            fixed_residues_selector="target"
             config_file="examples/rfd4_pipeline.yaml"
             prefix_name="of3_"
             work_dir="03_evaluate" />

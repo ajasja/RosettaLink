@@ -17,7 +17,7 @@ metrics.refolding_oracles.oracle_ppi.template_query: "'chain_id==\"B\"'"
 # condition alone, which a target held as a coordinate group does not match,
 # so both are dropped and ppi.pass, which needs one of them, can never be
 # met. These are the masks of RFD4-Proteina PR #60, which reach it through
-# the conditioning conditioned_selector records. Drop them once the PR is
+# the conditioning fixed_residues_selector records. Drop them once the PR is
 # released.
 metrics.refolding_metrics.refolded_target_aligned_binder_rmsd.align_mask: "\"~is_chain_of_interest & (sa_mask('C_CRD') | sa_mask('SA_CRDSRC') | is_dna)\""
 metrics.refolding_metrics.refolded_target_backbone_aligned_binder_rmsd.align_mask: "\"~is_chain_of_interest & (sa_mask('C_CRD') | sa_mask('SA_CRDSRC')) & is_protein_backbone\""

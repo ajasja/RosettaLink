@@ -294,7 +294,7 @@ def test_every_design_carries_the_prefixed_all_label(results):
 def test_the_held_chain_is_recorded_in_the_structure(evaluate_results):
 	"""rfd4 names the designed chain from what was conditioned, a record a
 	pose does not carry, so the mover writes one for the residues
-	conditioned_selector names."""
+	fixed_residues_selector names."""
 	_, _, work_dir = evaluate_results
 	for path in sorted((work_dir / "02_evaluate").rglob("inputs/*.cif")):
 		lines = path.read_text().splitlines()

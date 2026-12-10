@@ -72,7 +72,7 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
 
     def __init__(self, mode="generate", contig=None, num_replicates=None,
                  batch_size=None, hold_input=True, metrics_tags=None,
-                 conditioned_selector=None, replace_pose=True, spec_file=None,
+                 fixed_residues_selector=None, replace_pose=True, spec_file=None,
                  config_file=None, run_command="",
                  extra_args=None, work_dir=None, prefix_name=""):
         BaseLinkMover.BaseLinkMover.__init__(self)
@@ -83,7 +83,7 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
         self.batch_size_ = batch_size
         self.hold_input_ = hold_input
         self.metrics_tags_ = metrics_tags
-        self.conditioned_selector_ = conditioned_selector
+        self.fixed_residues_selector_ = fixed_residues_selector
         self.spec_file_ = spec_file
         self.config_file_ = config_file
         self.run_command_ = run_command
@@ -105,7 +105,7 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
         copy.batch_size_ = self.batch_size_
         copy.hold_input_ = self.hold_input_
         copy.metrics_tags_ = self.metrics_tags_
-        copy.conditioned_selector_ = self.conditioned_selector_
+        copy.fixed_residues_selector_ = self.fixed_residues_selector_
         copy.spec_file_ = self.spec_file_
         copy.config_file_ = self.config_file_
         copy.run_command_ = self.run_command_
@@ -235,17 +235,17 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
         Path(path).write_text("\n".join(kept) + "\n")
 
     def _conditioned_residues(self, pose):
-        """Which residues conditioned_selector names, or None when unset."""
-        if self.conditioned_selector_ is None:
+        """Which residues fixed_residues_selector names, or None when unset."""
+        if self.fixed_residues_selector_ is None:
             return None
-        selection = self.conditioned_selector_.apply(pose)
+        selection = self.fixed_residues_selector_.apply(pose)
         conditioned = [selection[resnum]
                        for resnum in range(1, pose.total_residue() + 1)]
 
         held = sum(conditioned)
         if held in (0, len(conditioned)):
             self.tracer_warning << (
-                f"conditioned_selector names {held} of {len(conditioned)} "
+                f"fixed_residues_selector names {held} of {len(conditioned)} "
                 f"residue(s), so no part of the structure is left as the "
                 f"designed one and the metrics scoped to it are dropped \n"
             ) and self.tracer_warning.flush()
@@ -584,9 +584,9 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
         self.batch_size_ = tag.get_option_int("batch_size") if tag.hasOption("batch_size") else None
         self.hold_input_ = tag.get_option_bool("hold_input") if tag.hasOption("hold_input") else True
         self.metrics_tags_ = tag.get_option_string("metrics_tags") if tag.hasOption("metrics_tags") else None
-        self.conditioned_selector_ = (
-            get_residue_selector(tag.get_option_string("conditioned_selector"), data)
-            if tag.hasOption("conditioned_selector") else None)
+        self.fixed_residues_selector_ = (
+            get_residue_selector(tag.get_option_string("fixed_residues_selector"), data)
+            if tag.hasOption("fixed_residues_selector") else None)
         self.replace_pose_ = tag.get_option_bool("replace_pose") if tag.hasOption("replace_pose") else True
         self.spec_file_ = tag.get_option_string("spec_file") if tag.hasOption("spec_file") else None
         self.config_file_ = tag.get_option_string("config_file") if tag.hasOption("config_file") else None
@@ -666,7 +666,7 @@ class RFD4Proteina(BaseLinkMover.BaseLinkMover):
             "of the metrics the run writes is put on the pose as a score key",
             ""))
         attrlist.append(XMLSchemaAttribute.attribute_w_default(
-            "conditioned_selector",
+            "fixed_residues_selector",
             XMLSchemaType(xs_string),
             "Residues whose sequence and coordinates were held while the structure was "
             "designed, named as a residue selector, for mode=evaluate. Recorded in the "

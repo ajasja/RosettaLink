@@ -19,7 +19,7 @@
         <RFD4Proteina name="score_designs"
             mode="evaluate"
             metrics_tags="ppi_refolding"
-            conditioned_selector="target"
+            fixed_residues_selector="target"
             prefix_name="of3_"
             work_dir="{work_dir}/02_evaluate" />
     </MOVERS>
