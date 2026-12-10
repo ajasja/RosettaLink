@@ -217,11 +217,10 @@ def test_esmfold2_folds_through_the_worker(
 	from rosettalink.movers import ESMFold2 as module
 
 	stub = Path(__file__).parent / "stubs" / "esmfold2_worker.py"
-	monkeypatch.setattr(module, "WORKER_SCRIPT", stub)
 	monkeypatch.setenv("STUB_STRUCTURE", str(prediction_pdb))
 
 	mover = module.ESMFold2(
-		run_command=sys.executable, work_dir=str(tmp_path / "esm")
+		run_command=f"{sys.executable} {stub}", work_dir=str(tmp_path / "esm")
 	)
 	first, second = labelled_poses
 	previous = previous_step(mover, second)

@@ -22,6 +22,7 @@ test = ["pytest"]
 
 [project.scripts]
 rosetta_link_scripts = "rosettalink.scripts.run_xml:main"
+esmfold2_fold = "rosettalink.esmfold2_worker:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

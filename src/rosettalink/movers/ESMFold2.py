@@ -2,12 +2,17 @@
 # @brief Rosetta mover to run ESMFold2 (structure prediction), as an
 #        alternative to the ColabFold and Boltz2 movers.
 #
-# run_command is the whole command prefix that reaches the worker script
-# esmfold2_worker.py, so esm need not be installed alongside PyRosetta:
+# run_command is the whole command reaching esmfold2_fold, the worker this
+# package installs, so esm need not be installed alongside PyRosetta:
 #
-#   run_command="/path/to/esm-env/bin/python"
-#   run_command="conda run -n esm python"
-#   run_command="singularity run --nv /path/to/esm.sif python"
+#   run_command="esmfold2_fold"
+#   run_command="conda run -n esm esmfold2_fold"
+#   run_command="singularity run --nv /path/to/esm.sif esmfold2_fold"
+#
+# An environment without rosettalink installed names the worker script
+# instead:
+#
+#   run_command="/path/to/esm-env/bin/python /path/to/esmfold2_worker.py"
 #
 # Set on the tag or in the ESMFold2 section of rosettalink.config.yaml. With
 # neither, esm is imported in process instead, which needs esm 3.4.0 or newer
@@ -73,9 +78,6 @@ from rosettalink.utils import resolve_rmsd_atoms
 from rosettalink.utils import run_and_log
 from rosettalink.utils import setup_tracer
 from rosettalink.utils import work_dir
-
-# Worker script, run by absolute path under the run_command interpreter.
-WORKER_SCRIPT = Path(__file__).resolve().parent.parent / "esmfold2_worker.py"
 
 
 class ESMFold2(StructurePredictionMover.StructurePredictionMover):
@@ -301,7 +303,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         if self.fold_kwargs_:
             arguments.append(f"--fold_kwargs {shlex.quote(str(self.fold_kwargs_))}")
         run_and_log(
-            f"{command} {shlex.quote(str(WORKER_SCRIPT))} {' '.join(arguments)}",
+            f"{command} {' '.join(arguments)}",
             self.tracer_info,
             self.tracer_error,
         )
@@ -596,7 +598,7 @@ class ESMFold2(StructurePredictionMover.StructurePredictionMover):
         attrlist.append(XMLSchemaAttribute.attribute_w_default(
             "run_command",
             XMLSchemaType(xs_string),
-            "Command prefix that reaches the worker script, e.g. the python of an environment carrying esm. Left unset, the ESMFold2 section of the configuration file is used, and failing that esm is imported in process",
+            "Command reaching esmfold2_fold, the worker this package installs, e.g. conda run -n esm esmfold2_fold. Left unset, the ESMFold2 section of the configuration file is used, and failing that esm is imported in process",
             ""))
         attrlist.append(XMLSchemaAttribute.attribute_w_default(
             "fold_kwargs",
