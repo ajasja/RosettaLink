@@ -57,6 +57,8 @@
             <metric name="plddt_all" base_metric="pLDDT" />
             <metric name="plddt_binder" base_metric="pLDDT" selector="rfd_new_backbone" />
             <metric name="pAE_binder" base_metric="pAE" selector="rfd_new_backbone" />
+
+            <ipSAE name="ipsae_binder" first_selector="rfd_new_backbone" second_selector="rfd_fixed" />
         </ColabFold>
 
         <ColabFold name="predict_only_binder"
